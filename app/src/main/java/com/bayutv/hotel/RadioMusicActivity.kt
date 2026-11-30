@@ -1901,6 +1901,7 @@ class RadioMusicActivity : AppCompatActivity() {
 
     private lateinit var recentBarBox: LinearLayout
     private lateinit var playlistBarBox: LinearLayout
+    private lateinit var playlistScroll: HorizontalScrollView
     private lateinit var playlistChipRow: LinearLayout
 
     private lateinit var radioBarBox: LinearLayout
@@ -2223,13 +2224,13 @@ class RadioMusicActivity : AppCompatActivity() {
                 setColor(surfaceCard)
             }
         }
-        val plScroll = HorizontalScrollView(this).apply {
+        playlistScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             isFocusable = false
         }
         playlistChipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        plScroll.addView(playlistChipRow)
-        playlistBarBox.addView(plScroll, LinearLayout.LayoutParams(0, -2, 1f))
+        playlistScroll.addView(playlistChipRow)
+        playlistBarBox.addView(playlistScroll, LinearLayout.LayoutParams(0, -2, 1f))
 
         val btnNewPl = actionPillBtn("Playlist Baru", primary = true) { promptCreatePlaylist() }
         val btnDelPl = actionPillBtn("Hapus") { promptDeleteCurrentPlaylist() }
@@ -4285,9 +4286,13 @@ class RadioMusicActivity : AppCompatActivity() {
                 if (which == all.size) {
                     val newIdx = PlaylistStore.createPlaylist(this, albumTitle)
                     val added = PlaylistStore.addManyTracksToPlaylist(this, newIdx, tracks)
+                    selectedPlaylistIdx = newIdx
+                    if (activeTab == 1) loadUserPlaylists()
                     notice.show("Tersimpan", "$added lagu disimpan ke playlist \"$albumTitle\".", 3500L)
                 } else {
                     val added = PlaylistStore.addManyTracksToPlaylist(this, which, tracks)
+                    selectedPlaylistIdx = which
+                    if (activeTab == 1) loadUserPlaylists()
                     notice.show("Tersimpan", "$added lagu ditambahkan ke \"${all[which].name}\".", 3500L)
                 }
             }
@@ -4375,6 +4380,7 @@ class RadioMusicActivity : AppCompatActivity() {
 
     private fun renderPlaylistChipsAndTracks() {
         playlistChipRow.removeAllViews()
+        var selectedChipView: View? = null
         for ((idx, pl) in combinedPlaylists.withIndex()) {
             val isSel = idx == selectedPlaylistIdx
             val label = if (pl.isGoogleSynced && pl.tracks.isEmpty()) pl.name else "${pl.name} (${pl.tracks.size})"
@@ -4399,7 +4405,14 @@ class RadioMusicActivity : AppCompatActivity() {
                     renderPlaylistChipsAndTracks()
                 }
             }
+            if (isSel) selectedChipView = chip
             playlistChipRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        }
+        selectedChipView?.let { targetChip ->
+            playlistScroll.post {
+                val targetX = (targetChip.left - dp(12)).coerceAtLeast(0)
+                playlistScroll.smoothScrollTo(targetX, 0)
+            }
         }
 
         val currentPl = combinedPlaylists.getOrNull(selectedPlaylistIdx) ?: return
@@ -4469,6 +4482,8 @@ class RadioMusicActivity : AppCompatActivity() {
                     selectedPlaylistIdx = PlaylistStore.createPlaylist(this, name)
                     if (activeTab == 1) loadUserPlaylists()
                     notice.show("Playlist Dibuat", "\"$name\" siap diisi lagu.", 3000L)
+                } else {
+                    notice.show("Nama Kosong", "Ketik nama playlist terlebih dahulu.", 3000L)
                 }
             }
             .setNegativeButton("Batal", null)
@@ -4519,7 +4534,11 @@ class RadioMusicActivity : AppCompatActivity() {
                             if (nm.isNotEmpty()) {
                                 val newIdx = PlaylistStore.createPlaylist(this, nm)
                                 PlaylistStore.addTrackToPlaylist(this, newIdx, track)
+                                selectedPlaylistIdx = newIdx
+                                if (activeTab == 1) loadUserPlaylists()
                                 notice.show("Tersimpan", "Ditambahkan ke \"$nm\".", 3000L)
+                            } else {
+                                notice.show("Nama Kosong", "Ketik nama playlist terlebih dahulu.", 3000L)
                             }
                         }
                         .setNegativeButton("Batal", null)
@@ -4527,6 +4546,8 @@ class RadioMusicActivity : AppCompatActivity() {
                 } else {
                     val added = PlaylistStore.addTrackToPlaylist(this, which, track)
                     if (added) {
+                        selectedPlaylistIdx = which
+                        if (activeTab == 1) loadUserPlaylists()
                         notice.show("Tersimpan", "Ditambahkan ke \"${all[which].name}\".", 3000L)
                     } else {
                         notice.show("Sudah Ada", "Lagu ini sudah ada di \"${all[which].name}\".", 3000L)
