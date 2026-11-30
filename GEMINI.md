@@ -14,4 +14,4 @@
 - Semua tombol dan menu harus bisa dipilih pakai remote (fokus terlihat jelas).
 - Jangan mengubah file di folder .github/workflows tanpa izin saya.
 - Jangan menaruh password, keystore, atau API key di dalam kode.
-- - Jangan ubah versionCode/versionName secara manual. Versi naik otomatis dari GITHUB_RUN_NUMBER saat push ke GitHub.
+- Jangan ubah versionCode/versionName secara manual. Versi naik otomatis dari GITHUB_RUN_NUMBER saat push ke GitHub.

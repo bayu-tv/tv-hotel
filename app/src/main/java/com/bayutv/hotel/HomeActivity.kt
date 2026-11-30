@@ -41,6 +41,7 @@ import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -48,12 +49,16 @@ import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class HomeActivity : AppCompatActivity() {
 
@@ -1416,58 +1421,276 @@ class HomeActivity : AppCompatActivity() {
             if (tag <= now) return
             val assets = o.getJSONArray("assets")
             var found: String? = null
+            var foundSize = -1L
             for (i in 0 until assets.length()) {
                 val a = assets.getJSONObject(i)
-                if (a.getString("name").endsWith(".apk")) found = a.getString("browser_download_url")
+                if (a.getString("name").endsWith(".apk")) {
+                    found = a.getString("browser_download_url")
+                    foundSize = a.optLong("size", -1L)
+                }
             }
             val url = found ?: return
-            ui.post { askUpdate(tag, url) }
+            ui.post { askUpdate(tag, url, foundSize) }
         } catch (e: Exception) {
         }
     }
 
-    private fun askUpdate(tag: Int, url: String) {
+    private fun askUpdate(tag: Int, url: String, sizeBytes: Long = -1L) {
         if (isFinishing || isDestroyed) return
+        val sizeInfo = if (sizeBytes > 0L) " (ukuran " + formatMb(sizeBytes) + ")" else ""
         AlertDialog.Builder(this)
             .setTitle("Ada versi baru (v" + tag + ")")
-            .setMessage("Tekan Perbarui untuk mengunduh dan memasang. Aplikasi akan tertutup sebentar saat pemasangan.")
-            .setPositiveButton("Perbarui") { _, _ -> startUpdate(url) }
+            .setMessage("Tekan Perbarui untuk mengunduh dan memasang" + sizeInfo + ". Aplikasi akan tertutup sebentar saat pemasangan.")
+            .setPositiveButton("Perbarui") { _, _ -> startUpdate(url, sizeBytes) }
+            .setNeutralButton("Unduh di Browser") { _, _ -> openDownloadInBrowser(url) }
             .setNegativeButton("Nanti", null)
             .show()
     }
 
-    private fun startUpdate(url: String) {
+    private fun formatMb(bytes: Long): String =
+        String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+
+    private fun formatSpeed(bytesPerSec: Long): String =
+        if (bytesPerSec >= 1024L * 1024L) {
+            String.format(Locale.US, "%.1f MB/dtk", bytesPerSec / (1024.0 * 1024.0))
+        } else {
+            "${(bytesPerSec / 1024L).coerceAtLeast(0L)} KB/dtk"
+        }
+
+    private fun openDownloadInBrowser(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            notice.show("Tidak ada browser", "Perangkat tidak memiliki aplikasi browser untuk membuka tautan unduhan.", 6000L)
+        }
+    }
+
+    private fun openDownloadConnection(startUrl: String, resumeFrom: Long): HttpURLConnection {
+        var cur = startUrl
+        for (hop in 0 until 6) {
+            val c = URL(cur).openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 15000
+            c.readTimeout = 25000
+            c.setRequestProperty("User-Agent", "B-Box")
+            c.setRequestProperty("Accept", "application/octet-stream")
+            c.setRequestProperty("Accept-Encoding", "identity")
+            if (resumeFrom > 0L) c.setRequestProperty("Range", "bytes=$resumeFrom-")
+            val code = c.responseCode
+            if (code in 300..399) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) throw IOException("Redirect kosong ($code)")
+                cur = URL(URL(cur), loc).toString()
+                continue
+            }
+            return c
+        }
+        throw IOException("Terlalu banyak redirect")
+    }
+
+    private fun downloadApkWithResume(
+        url: String,
+        dest: File,
+        expectedSizeHint: Long,
+        cancelled: AtomicBoolean,
+        onConn: (HttpURLConnection?) -> Unit,
+        onProgress: (downloaded: Long, total: Long, speed: String) -> Unit,
+        onRetry: (attempt: Int, maxRetries: Int, errName: String) -> Unit
+    ) {
+        val maxAttempts = 4
+        var totalBytes = expectedSizeHint
+        val buf = ByteArray(16384)
+        for (attempt in 1..maxAttempts) {
+            if (cancelled.get()) return
+            var conn: HttpURLConnection? = null
+            try {
+                val resumeFrom = if (dest.exists()) dest.length() else 0L
+                conn = openDownloadConnection(url, resumeFrom)
+                onConn(conn)
+                val code = conn.responseCode
+
+                val appendMode: Boolean
+                var downloaded: Long
+                when {
+                    resumeFrom > 0L && code == 206 -> {
+                        appendMode = true
+                        downloaded = resumeFrom
+                        val rangeTotal = conn.getHeaderField("Content-Range")
+                            ?.substringAfterLast('/')
+                            ?.toLongOrNull()
+                        val partLen = conn.getHeaderField("Content-Length")?.toLongOrNull()
+                        totalBytes = rangeTotal ?: partLen?.let { resumeFrom + it } ?: totalBytes
+                    }
+                    code == 200 -> {
+                        appendMode = false
+                        downloaded = 0L
+                        val len = conn.getHeaderField("Content-Length")?.toLongOrNull()
+                        if (len != null && len > 0L) totalBytes = len
+                    }
+                    resumeFrom > 0L && code == 416 -> {
+                        if (totalBytes > 0L && resumeFrom == totalBytes) return
+                        dest.delete()
+                        throw IOException("Range tidak valid (416)")
+                    }
+                    else -> throw IOException("HTTP $code")
+                }
+
+                var lastUiMs = System.currentTimeMillis()
+                var lastUiBytes = downloaded
+                conn.inputStream.use { input ->
+                    FileOutputStream(dest, appendMode).use { out ->
+                        while (!cancelled.get()) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            downloaded += n
+                            val nowMs = System.currentTimeMillis()
+                            val elapsed = nowMs - lastUiMs
+                            if (elapsed >= 250L) {
+                                val rate = ((downloaded - lastUiBytes) * 1000L) / elapsed.coerceAtLeast(1L)
+                                lastUiMs = nowMs
+                                lastUiBytes = downloaded
+                                onProgress(downloaded, totalBytes, formatSpeed(rate))
+                            }
+                        }
+                    }
+                }
+                if (cancelled.get()) return
+                break
+            } catch (e: IOException) {
+                if (cancelled.get() || attempt >= maxAttempts) throw e
+                onRetry(attempt, maxAttempts - 1, e.javaClass.simpleName)
+                try { Thread.sleep(1500L) } catch (_: InterruptedException) {}
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+                onConn(null)
+            }
+        }
+        if (!cancelled.get() && (dest.length() < 100000L || (totalBytes > 0L && dest.length() != totalBytes))) {
+            throw IOException("unduhan tidak lengkap (${formatMb(dest.length())})")
+        }
+    }
+
+    private fun startUpdate(url: String, expectedSizeHint: Long = -1L) {
         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
             notice.show("Perlu izin", "Izinkan 'Pasang aplikasi tak dikenal' untuk B-Box, lalu buka lagi aplikasinya dan tekan Perbarui.", 9000L)
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + packageName)))
             return
         }
-        notice.show("Pembaruan", "Mengunduh versi baru...")
+        if (isFinishing || isDestroyed) return
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+        }
+        val statusTv = TextView(this).apply {
+            text = "Menghubungkan ke server..."
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, Ui.sp(this@HomeActivity, 14f))
+            setPadding(0, dp(10), 0, 0)
+        }
+        box.addView(bar, LinearLayout.LayoutParams(-1, -2))
+        box.addView(statusTv, LinearLayout.LayoutParams(-1, -2))
+
+        val f = File(cacheDir, "update.apk")
+        f.delete()
+        val cancelled = AtomicBoolean(false)
+        val activeConn = AtomicReference<HttpURLConnection?>(null)
+
+        val cancelAll = {
+            cancelled.set(true)
+            Thread {
+                try { activeConn.get()?.disconnect() } catch (_: Exception) {}
+                f.delete()
+            }.start()
+        }
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Mengunduh pembaruan")
+            .setView(box)
+            .setNeutralButton("Unduh di Browser") { _, _ ->
+                cancelAll()
+                openDownloadInBrowser(url)
+            }
+            .setNegativeButton("Batal") { _, _ -> cancelAll() }
+            .setOnCancelListener { cancelAll() }
+            .create()
+        dlg.show()
+
         Thread {
             try {
-                val f = File(cacheDir, "update.apk")
-                f.delete()
-                val c = URL(url).openConnection() as HttpURLConnection
-                c.connectTimeout = 10000
-                c.readTimeout = 30000
-                c.setRequestProperty("User-Agent", "B-Box")
-                val expect = c.contentLength
-                c.inputStream.use { input -> f.outputStream().use { out -> input.copyTo(out) } }
-                if (f.length() < 100000L || (expect > 0 && f.length() != expect.toLong())) throw java.io.IOException("unduhan tidak lengkap")
-                ui.post { if (!isFinishing) installApk(f) }
+                downloadApkWithResume(
+                    url = url,
+                    dest = f,
+                    expectedSizeHint = expectedSizeHint,
+                    cancelled = cancelled,
+                    onConn = { activeConn.set(it) },
+                    onProgress = { curSnap, totSnap, speedText ->
+                        ui.post {
+                            if (cancelled.get() || isFinishing || isDestroyed) return@post
+                            if (totSnap > 0L) {
+                                val pct = ((curSnap * 100L) / totSnap).toInt().coerceIn(0, 100)
+                                bar.isIndeterminate = false
+                                bar.progress = pct
+                                statusTv.text = "${formatMb(curSnap)} / ${formatMb(totSnap)} ($pct%) · $speedText"
+                            } else {
+                                bar.isIndeterminate = true
+                                statusTv.text = "${formatMb(curSnap)} terunduh · $speedText"
+                            }
+                        }
+                    },
+                    onRetry = { attempt, maxRetries, errName ->
+                        ui.post {
+                            if (!cancelled.get() && !isFinishing && !isDestroyed) {
+                                bar.isIndeterminate = true
+                                statusTv.text = "Koneksi terputus ($errName), menyambung ulang ($attempt/$maxRetries)..."
+                            }
+                        }
+                    }
+                )
+                if (cancelled.get()) return@Thread
+                ui.post {
+                    if (!isFinishing && !isDestroyed && dlg.isShowing) dlg.dismiss()
+                    if (!cancelled.get() && !isFinishing && !isDestroyed) installApk(f)
+                }
             } catch (e: Exception) {
-                ui.post { notice.show("Pembaruan gagal", "Tidak bisa mengunduh: " + e.javaClass.simpleName, 6000L) }
+                if (cancelled.get()) {
+                    f.delete()
+                    return@Thread
+                }
+                f.delete()
+                val detail = e.message?.take(80)?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""
+                ui.post {
+                    if (!isFinishing && !isDestroyed && dlg.isShowing) dlg.dismiss()
+                    if (!isFinishing && !isDestroyed) {
+                        AlertDialog.Builder(this)
+                            .setTitle("Pembaruan gagal")
+                            .setMessage("Tidak bisa mengunduh (${e.javaClass.simpleName}$detail).\n\nAnda bisa mencoba lagi atau mengunduh lewat browser.")
+                            .setPositiveButton("Coba Lagi") { _, _ -> startUpdate(url, expectedSizeHint) }
+                            .setNeutralButton("Unduh di Browser") { _, _ -> openDownloadInBrowser(url) }
+                            .setNegativeButton("Tutup", null)
+                            .show()
+                    }
+                }
             }
         }.start()
     }
 
     private fun installApk(f: File) {
         notice.hide()
-        val uri = FileProvider.getUriForFile(this, packageName + ".fileprovider", f)
-        val i = Intent(Intent.ACTION_VIEW)
-        i.setDataAndType(uri, "application/vnd.android.package-archive")
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        startActivity(i)
+        try {
+            val uri = FileProvider.getUriForFile(this, packageName + ".fileprovider", f)
+            val i = Intent(Intent.ACTION_VIEW)
+            i.setDataAndType(uri, "application/vnd.android.package-archive")
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(i)
+        } catch (e: Exception) {
+            notice.show("Gagal memasang", "Tidak bisa membuka pemasang APK: " + e.javaClass.simpleName, 6000L)
+        }
     }
 
     private fun dur(m: Int): String = (m / 60).toString() + " jam " + (m % 60) + " menit"
